@@ -1,0 +1,21 @@
+services:
+  tygodnik-kindle:
+    container_name: tygodnik-kindle
+    image: ghcr.io/adorobis/tygodnik-kindle:latest
+    restart: unless-stopped
+    environment:
+      TZ: Europe/Warsaw
+    volumes:
+      - ./config:/config:ro # config.env z hasłami
+      - ./data:/data # stan i gotowe pliki EPUB
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      options:
+        max-size: 1m
+        max-file: "3"

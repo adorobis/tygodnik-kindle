@@ -1,0 +1,9 @@
+config/*
+!config/config.env.example
+data/
+*.epub
+*.log
+.env
+__pycache__/
+.pytest_cache/
+.venv/

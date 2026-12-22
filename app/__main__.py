@@ -1,0 +1,224 @@
+import argparse
+import imaplib
+import json
+import sys
+import time
+from datetime import datetime
+from itertools import takewhile
+from pathlib import Path
+
+from . import config, confirm, mail
+from .site import AuthError, Site, SiteError
+
+CONFIG = Path("/config/config.env")
+DATA = Path("/data")
+MAX_EPUB = 18_000_000  # Gmail: 25 MB na wiadomość po zakodowaniu base64
+KEEP = 8  # ile ostatnich plików EPUB zostawić
+FIRST_RUN = 4  # ile ostatnich numerów wysłać przy pierwszym uruchomieniu
+LATE = 24 * 3600  # po tylu sekundach bez pliku EPUB wysyłamy powiadomienie
+ALERT_EVERY = 24 * 3600
+CONFIRM_WAIT = 120  # tyle sekund po wysyłce czekamy na prośbę Amazona o potwierdzenie
+CONFIRM_POLL = 10
+CONFIRM_KEEP = 6 * 3600  # potem uznajemy, że Amazon nie prosił o potwierdzenie
+RELEASE_MINUTES = 15  # jak często sprawdzać w porze publikacji
+
+
+def log(msg):
+    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}", flush=True)
+
+
+def load_state():
+    path = DATA / "state.json"
+    return json.loads(path.read_text()) if path.exists() else {"sent": {}}
+
+
+def save_state(state):
+    tmp = DATA / "state.json.tmp"
+    tmp.write_text(json.dumps(state, indent=1, ensure_ascii=False))
+    tmp.replace(DATA / "state.json")
+
+
+def deliver(site, cfg, issue, state):
+    data = site.download(issue)
+    folder = DATA / "epub"
+    folder.mkdir(exist_ok=True)
+    (folder / issue.filename).write_bytes(data)
+    for old in sorted(folder.glob("*.epub"), key=lambda p: p.stat().st_mtime)[:-KEEP]:
+        old.unlink()
+    if len(data) > MAX_EPUB:
+        raise SiteError(f"EPUB numeru {issue.number} jest za duży na e-mail ({len(data) / 1e6:.0f} MB)")
+    start = time.time()
+    mail.send_epub(cfg, f"Tygodnik Powszechny {issue.number}", issue.filename, data)
+    state["sent"][issue.number] = f"{datetime.now():%Y-%m-%d %H:%M}"
+    state.setdefault("confirm", []).append({"number": issue.number, "start": start, "end": time.time()})
+    save_state(state)
+    log(f"Wysłano numer {issue.number} na Kindle ({len(data) / 1e6:.1f} MB)")
+    # Czekamy przed kolejną wysyłką, żeby każda prośba pasowała do jednego numeru.
+    deadline = time.time() + CONFIRM_WAIT
+    while state["confirm"] and time.time() < deadline:
+        time.sleep(CONFIRM_POLL)
+        confirm_pending(cfg, state)
+
+
+def confirm_pending(cfg, state):
+    done = state.setdefault("confirmed", [])
+    for item in list(state.get("confirm", [])):
+        try:
+            uid = confirm.confirm(cfg, item["start"], item["end"], done)
+        except (confirm.ConfirmError, mail.MailAuthError, OSError, imaplib.IMAP4.error) as e:
+            log(f"Potwierdzenie numeru {item['number']}: {e}")
+            if isinstance(e, OSError):
+                continue  # kłopot z siecią, spróbujemy przy następnym sprawdzeniu
+            state["confirm"].remove(item)
+            save_state(state)
+            alert(cfg, state, f"Nie udało się potwierdzić wysyłki numeru {item['number']}: {e}. "
+                              "Kliknij „Verify Request” w mailu od Amazona, masz na to 48 godzin.")
+            continue
+        if uid:
+            done.append(uid)
+            del done[:-50]
+            state["confirm"].remove(item)
+            log(f"Potwierdzono w Amazonie numer {item['number']}")
+        elif time.time() - item["end"] > CONFIRM_KEEP:
+            state["confirm"].remove(item)
+        save_state(state)
+
+
+def check_new(cfg, state, site=None, now=None):
+    """Wysyła wydania, których jeszcze nie było."""
+    now = now or time.time()
+    site = site or Site()
+    confirm_pending(cfg, state)
+    issues = site.issues(cfg["TP_LOGIN"], cfg["TP_PASSWORD"])
+    if state["sent"]:
+        # Tylko numery nowsze od ostatnio wysłanego. Starsze, nawet jeśli widoczne na koncie, pomijamy.
+        new = list(takewhile(lambda i: i.number not in state["sent"], issues))
+    else:
+        new = issues[:FIRST_RUN]
+    for issue in reversed(new):
+        deliver(site, cfg, issue, state)
+    current = site.current()
+    if current in state["sent"]:
+        if state.pop("waiting", None):
+            save_state(state)
+        return
+    waiting = state.get("waiting") or {}
+    if waiting.get("number") != current:
+        state["waiting"] = {"number": current, "since": now}
+        save_state(state)
+        log(f"Numer {current} jest już na stronie, ale bez pliku EPUB. Będę sprawdzać dalej.")
+    elif now - waiting["since"] > LATE:
+        alert(cfg, state, f"Numer {current} nadal nie ma pliku EPUB w „Moje konto”.")
+
+
+def alert(cfg, state, error):
+    """E-mail o problemie, najwyżej raz na dobę dla tego samego błędu."""
+    last = state.get("alert") or {}
+    if last.get("text") == error and time.time() - last["at"] < ALERT_EVERY:
+        return
+    try:
+        mail.notify(cfg, "Tygodnik na Kindle: problem", f"{error}\n\nLogi: docker logs tygodnik-kindle\n")
+    except Exception as e:
+        log(f"Nie udało się wysłać powiadomienia: {e}")
+        return
+    state["alert"] = {"text": error, "at": time.time()}
+    save_state(state)
+
+
+def rest(minutes, stamp):
+    """Czeka, ale budzi się wcześniej, gdy ktoś poprawi config.env."""
+    end = time.time() + minutes * 60
+    while time.time() < end:
+        time.sleep(min(30, max(1, end - time.time())))
+        if CONFIG.exists() and CONFIG.stat().st_mtime != stamp:
+            return
+
+
+def interval(cfg, now=None):
+    """Pliki pojawiają się we wtorki po południu, więc od wtorku 12:00 do końca środy sprawdzamy częściej."""
+    now = now or datetime.now()
+    if (now.weekday() == 1 and now.hour >= 12) or now.weekday() == 2:
+        return min(RELEASE_MINUTES, cfg["CHECK_MINUTES"])
+    return cfg["CHECK_MINUTES"]
+
+
+def loop():
+    log("Start")
+    site, site_stamp = None, None
+    waiting = None
+    failures = 0
+    while True:
+        try:
+            stamp = CONFIG.stat().st_mtime if CONFIG.exists() else 0
+            cfg = config.load(CONFIG)
+            waiting = None
+        except config.ConfigError as e:
+            if str(e) != waiting:
+                waiting = str(e)
+                log(f"Czekam na konfigurację: {e}")
+            time.sleep(60)
+            continue
+        if stamp != site_stamp:  # nowy config.env, więc nowa sesja
+            site, site_stamp = Site(), stamp
+        minutes = interval(cfg)
+        state = load_state()
+        try:
+            check_new(cfg, state, site)
+            failures = 0
+        except (AuthError, mail.MailAuthError) as e:
+            log(f"Błąd logowania: {e}")
+            minutes = 24 * 60  # nie próbujemy w kółko z błędnym hasłem
+            alert(cfg, state, str(e))
+        except Exception as e:
+            failures += 1
+            log(f"Błąd: {type(e).__name__}: {e}")
+            if failures >= 3:  # pojedyncza awaria sieci nie jest warta maila
+                alert(cfg, state, f"{type(e).__name__}: {e}")
+        rest(minutes, stamp)
+
+
+def verify(cfg):
+    ok = True
+    site = Site()
+    try:
+        log(f"Aktualny numer: {site.current()}")
+        numbers = [i.number for i in site.issues(cfg["TP_LOGIN"], cfg["TP_PASSWORD"])]
+        log("Tygodnik: logowanie OK, EPUB dla numerów " + ", ".join(numbers))
+    except SiteError as e:
+        ok = False
+        log(f"Tygodnik: {e}")
+    try:
+        mail.check(cfg)
+        confirm.fetch(cfg, time.time())
+        log("Gmail: wysyłka i odczyt OK")
+    except Exception as e:
+        ok = False
+        log(f"Gmail: {e}")
+    return ok
+
+
+def main():
+    p = argparse.ArgumentParser(prog="tygodnik-kindle")
+    p.add_argument("command", choices=["run", "check", "send"], nargs="?", default="run",
+                   help="run: praca ciągła; check: test haseł, nic nie wysyła; send: wyślij numer teraz")
+    p.add_argument("--issue", help="np. 50/2026 (domyślnie najnowszy)")
+    args = p.parse_args()
+    if args.command == "run":
+        return loop()
+    try:
+        cfg = config.load(CONFIG)
+        if args.command == "check":
+            sys.exit(0 if verify(cfg) else 1)
+        site = Site()
+        issues = {i.number: i for i in site.issues(cfg["TP_LOGIN"], cfg["TP_PASSWORD"])}
+        number = args.issue or next(iter(issues))
+        if number not in issues:
+            raise SiteError(f"nie ma numeru {number}, dostępne: {', '.join(issues)}")
+        deliver(site, cfg, issues[number], load_state())
+    except (config.ConfigError, SiteError, mail.MailAuthError, OSError) as e:
+        log(f"Błąd: {e}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
