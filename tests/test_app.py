@@ -75,7 +75,7 @@ def sent(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "DATA", tmp_path)
     Fake.current, Fake.files, Fake.body, Fake.logins = "50/2026", ["50/2026", "49/2026"], epub(), 0
     out = []
-    monkeypatch.setattr(mail, "send_epub", lambda cfg, title, name, data: out.append(name))
+    monkeypatch.setattr(mail, "send_epub", lambda cfg, to, title, name, data: out.append(name if to == CFG["KINDLE_EMAIL"] else (to, name)))
     monkeypatch.setattr(mail, "notify", lambda cfg, subject, text: out.append("ALERT"))
     monkeypatch.setattr(cli, "CONFIRM_WAIT", 0)
     monkeypatch.setattr(confirm, "fetch", lambda cfg, since: [])
@@ -249,3 +249,38 @@ def test_pending_confirmation_is_remembered(sent, monkeypatch, opened):
 def test_schedule():
     t = lambda day, hour: cli.interval(CFG, datetime(2026, 12, day, hour))  # 15.12.2026 to wtorek
     assert (t(15, 11), t(15, 12), t(16, 23), t(17, 0)) == (60, 15, 15, 60)
+
+
+BOTH = {**CFG, "POCKETBOOK_EMAIL": "p@example.com"}
+
+
+def name(n):
+    return f"tygodnik-powszechny-{n}-2026.epub"
+
+
+def test_pocketbook_added_later_gets_last_four_and_kindle_nothing(sent):
+    Fake.files = [f"{n}/2026" for n in range(50, 44, -1)]
+    run()
+    sent.clear()
+    cli.check_new(BOTH, cli.load_state())
+    cli.check_new(BOTH, cli.load_state())
+    assert sent == [("p@example.com", name(n)) for n in (47, 48, 49, 50)]
+    # potwierdzenia w Amazonie dotyczą tylko Kindle
+    assert len(cli.load_state()["confirm"]) == 4
+
+
+@pytest.mark.parametrize("broken, other", [("k@example.com", "p@example.com"), ("p@example.com", "k@example.com")])
+def test_one_reader_failing_does_not_block_or_repeat_the_other(sent, monkeypatch, broken, other):
+    out, down = [], [True]
+
+    def send(cfg, to, title, filename, data):
+        if to == broken and down[0]:
+            raise OSError("smtp")
+        out.append((to, filename))
+    monkeypatch.setattr(mail, "send_epub", send)
+    with pytest.raises(OSError):
+        cli.check_new(BOTH, cli.load_state())
+    assert out == [(other, name(49)), (other, name(50))]
+    down[0] = False
+    cli.check_new(BOTH, cli.load_state())
+    assert out[2:] == [(broken, name(49)), (broken, name(50))]

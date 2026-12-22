@@ -44,8 +44,8 @@ def _message(cfg, to, subject, text):
     return msg
 
 
-def send_epub(cfg, title, filename, data):
-    msg = _message(cfg, cfg["KINDLE_EMAIL"], title, title)
+def send_epub(cfg, to, title, filename, data):
+    msg = _message(cfg, to, title, title)
     msg.add_attachment(data, maintype="application", subtype="epub+zip", filename=filename)
     with _connect(cfg) as smtp:
         smtp.send_message(msg)

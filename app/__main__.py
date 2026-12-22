@@ -20,6 +20,8 @@ ALERT_EVERY = 24 * 3600
 CONFIRM_WAIT = 120  # tyle sekund po wysyłce czekamy na prośbę Amazona o potwierdzenie
 CONFIRM_POLL = 10
 CONFIRM_KEEP = 6 * 3600  # potem uznajemy, że Amazon nie prosił o potwierdzenie
+# nazwa: (pole w config.env, klucz listy wysłanych numerów w state.json)
+READERS = {"kindle": ("KINDLE_EMAIL", "sent"), "pocketbook": ("POCKETBOOK_EMAIL", "sent_pocketbook")}
 RELEASE_MINUTES = 15  # jak często sprawdzać w porze publikacji
 
 
@@ -38,7 +40,12 @@ def save_state(state):
     tmp.replace(DATA / "state.json")
 
 
-def deliver(site, cfg, issue, state):
+def active_readers(cfg):
+    return [name for name, (field, _) in READERS.items() if cfg.get(field)]
+
+
+def fetch(site, issue):
+    """Pobiera EPUB, zapisuje kopię w data/epub i zwraca jego treść."""
     data = site.download(issue)
     folder = DATA / "epub"
     folder.mkdir(exist_ok=True)
@@ -47,12 +54,20 @@ def deliver(site, cfg, issue, state):
         old.unlink()
     if len(data) > MAX_EPUB:
         raise SiteError(f"EPUB numeru {issue.number} jest za duży na e-mail ({len(data) / 1e6:.0f} MB)")
+    return data
+
+
+def deliver(cfg, reader, issue, data, state):
+    field, key = READERS[reader]
     start = time.time()
-    mail.send_epub(cfg, f"Tygodnik Powszechny {issue.number}", issue.filename, data)
-    state["sent"][issue.number] = f"{datetime.now():%Y-%m-%d %H:%M}"
-    state.setdefault("confirm", []).append({"number": issue.number, "start": start, "end": time.time()})
+    mail.send_epub(cfg, cfg[field], f"Tygodnik Powszechny {issue.number}", issue.filename, data)
+    state.setdefault(key, {})[issue.number] = f"{datetime.now():%Y-%m-%d %H:%M}"
+    if reader == "kindle":
+        state.setdefault("confirm", []).append({"number": issue.number, "start": start, "end": time.time()})
     save_state(state)
-    log(f"Wysłano numer {issue.number} na Kindle ({len(data) / 1e6:.1f} MB)")
+    log(f"Wysłano numer {issue.number} na {reader} ({len(data) / 1e6:.1f} MB)")
+    if reader != "kindle":
+        return
     # Czekamy przed kolejną wysyłką, żeby każda prośba pasowała do jednego numeru.
     deadline = time.time() + CONFIRM_WAIT
     while state["confirm"] and time.time() < deadline:
@@ -90,15 +105,26 @@ def check_new(cfg, state, site=None, now=None):
     site = site or Site()
     confirm_pending(cfg, state)
     issues = site.issues(cfg["TP_LOGIN"], cfg["TP_PASSWORD"])
-    if state["sent"]:
-        # Tylko numery nowsze od ostatnio wysłanego. Starsze, nawet jeśli widoczne na koncie, pomijamy.
-        new = list(takewhile(lambda i: i.number not in state["sent"], issues))
-    else:
-        new = issues[:FIRST_RUN]
-    for issue in reversed(new):
-        deliver(site, cfg, issue, state)
+    files, errors = {}, []
+    for reader in active_readers(cfg):
+        sent = state.get(READERS[reader][1]) or {}
+        if sent:
+            # Tylko numery nowsze od ostatnio wysłanego. Starsze, nawet jeśli widoczne na koncie, pomijamy.
+            new = list(takewhile(lambda i: i.number not in sent, issues))
+        else:
+            new = issues[:FIRST_RUN]
+        try:
+            for issue in reversed(new):
+                if issue.number not in files:
+                    files[issue.number] = fetch(site, issue)
+                deliver(cfg, reader, issue, files[issue.number], state)
+        except Exception as e:  # kłopot z jednym czytnikiem nie może zatrzymać drugiego
+            log(f"Wysyłka na {reader}: {type(e).__name__}: {e}")
+            errors.append(e)
+    if errors:
+        raise errors[0]
     current = site.current()
-    if current in state["sent"]:
+    if current in {i.number for i in issues}:
         if state.pop("waiting", None):
             save_state(state)
         return
@@ -190,7 +216,7 @@ def verify(cfg):
     try:
         mail.check(cfg)
         confirm.fetch(cfg, time.time())
-        log("Gmail: wysyłka i odczyt OK")
+        log("Gmail: wysyłka i odczyt OK, czytniki: " + ", ".join(active_readers(cfg)))
     except Exception as e:
         ok = False
         log(f"Gmail: {e}")
@@ -202,6 +228,7 @@ def main():
     p.add_argument("command", choices=["run", "check", "send"], nargs="?", default="run",
                    help="run: praca ciągła; check: test haseł, nic nie wysyła; send: wyślij numer teraz")
     p.add_argument("--issue", help="np. 50/2026 (domyślnie najnowszy)")
+    p.add_argument("--to", choices=list(READERS), help="tylko na ten czytnik (domyślnie na wszystkie skonfigurowane)")
     args = p.parse_args()
     if args.command == "run":
         return loop()
@@ -214,7 +241,12 @@ def main():
         number = args.issue or next(iter(issues))
         if number not in issues:
             raise SiteError(f"nie ma numeru {number}, dostępne: {', '.join(issues)}")
-        deliver(site, cfg, issues[number], load_state())
+        readers = [args.to] if args.to else active_readers(cfg)
+        if args.to and args.to not in active_readers(cfg):
+            raise config.ConfigError(f"brakuje w config.env: {READERS[args.to][0]}")
+        data, state = fetch(site, issues[number]), load_state()
+        for reader in readers:
+            deliver(cfg, reader, issues[number], data, state)
     except (config.ConfigError, SiteError, mail.MailAuthError, OSError) as e:
         log(f"Błąd: {e}")
         sys.exit(1)
