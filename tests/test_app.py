@@ -15,7 +15,7 @@ import pytest
 from app import __main__ as cli, config, confirm, mail, site
 
 CFG = {"TP_LOGIN": "u", "TP_PASSWORD": "p$1", "GMAIL_ADDRESS": "me@example.com",
-       "GMAIL_APP_PASSWORD": "x", "KINDLE_EMAIL": "k@example.com", "CHECK_MINUTES": 60}
+       "GMAIL_APP_PASSWORD": "x", "KINDLE_EMAIL": "k@example.com"}
 
 
 def page(body, uid=0):
@@ -152,7 +152,7 @@ def test_config(tmp_path):
         config.load(f)
     f.write_text(f.read_text() + "KINDLE_EMAIL=k\n")
     c = config.load(f)
-    assert c["TP_PASSWORD"] == "x$y#=z" and c["GMAIL_APP_PASSWORD"] == "abcdef" and c["CHECK_MINUTES"] == 60
+    assert c["TP_PASSWORD"] == "x$y#=z" and c["GMAIL_APP_PASSWORD"] == "abcdef"
 
 
 def test_smtp_connection_is_retried(monkeypatch):
@@ -238,8 +238,8 @@ def test_pending_confirmation_is_remembered(sent, monkeypatch, opened):
     assert [i["number"] for i in state["confirm"]] == ["49/2026", "50/2026"]
     late = state["confirm"][1]["end"] + 100
     inbox(monkeypatch, ("9", late, amazon()))
-    state["confirm"][0]["start"] -= 9999
-    state["confirm"][0]["end"] -= 9999
+    state["confirm"][0]["start"] -= 3000
+    state["confirm"][0]["end"] -= 3000
     cli.save_state(state)
     run()
     state = cli.load_state()
@@ -247,8 +247,12 @@ def test_pending_confirmation_is_remembered(sent, monkeypatch, opened):
 
 
 def test_schedule():
-    t = lambda day, hour: cli.interval(CFG, datetime(2026, 12, day, hour))  # 15.12.2026 to wtorek
-    assert (t(15, 11), t(15, 12), t(16, 23), t(17, 0)) == (60, 15, 15, 60)
+    def after(day, hour, minute=0):  # grudzień 2026: 21 to poniedziałek
+        return cli.next_check(datetime(2026, 12, day, hour, minute)).strftime("%d %H:%M")
+    assert [after(21, 5), after(21, 6), after(21, 12, 1)] == ["21 06:00", "21 12:00", "21 18:00"]
+    assert after(21, 18) == "22 00:00"  # wtorek
+    assert [after(22, 12, 30), after(24, 21), after(24, 22)] == ["22 14:00", "24 22:00", "25 06:00"]
+    assert after(27, 19) == "28 06:00"
 
 
 BOTH = {**CFG, "POCKETBOOK_EMAIL": "p@example.com"}

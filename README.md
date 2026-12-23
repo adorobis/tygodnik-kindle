@@ -8,8 +8,8 @@ zgodnie z [regulaminem](https://www.tygodnikpowszechny.pl/regulamin-tresci-cyfro
 
 ## Jak działa
 
-- Loguje się na konto i sprawdza, czy w „Moje konto” jest nowy numer: od wtorku 12:00 do końca środy co 15 minut,
-  poza tym co godzinę.
+- Loguje się na konto i sprawdza, czy w „Moje konto” jest nowy numer: od wtorku do czwartku co 2 godziny,
+  w pozostałe dni o 6:00, 12:00 i 18:00.
 - Pobiera gotowy EPUB wydawcy i wysyła go z Gmaila na adres Kindle. Każdy numer idzie raz,
   a przy pierwszym uruchomieniu idą 4 ostatnie.
 - Jeśli podasz `POCKETBOOK_EMAIL`, wysyła te same pliki także na PocketBook. Każdy czytnik ma osobną listę

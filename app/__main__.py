@@ -3,7 +3,7 @@ import imaplib
 import json
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, time as clock, timedelta
 from itertools import takewhile
 from pathlib import Path
 
@@ -19,10 +19,14 @@ LATE = 24 * 3600  # po tylu sekundach bez pliku EPUB wysyłamy powiadomienie
 ALERT_EVERY = 24 * 3600
 CONFIRM_WAIT = 120  # tyle sekund po wysyłce czekamy na prośbę Amazona o potwierdzenie
 CONFIRM_POLL = 10
-CONFIRM_KEEP = 6 * 3600  # potem uznajemy, że Amazon nie prosił o potwierdzenie
+CONFIRM_KEEP = 3600  # potem uznajemy, że Amazon nie prosił o potwierdzenie
 # nazwa: (pole w config.env, klucz listy wysłanych numerów w state.json)
 READERS = {"kindle": ("KINDLE_EMAIL", "sent"), "pocketbook": ("POCKETBOOK_EMAIL", "sent_pocketbook")}
-RELEASE_MINUTES = 15  # jak często sprawdzać w porze publikacji
+RELEASE_DAYS = (1, 2, 3)  # wtorek, środa, czwartek: numery wychodzą we wtorki po południu
+RELEASE_HOURS = range(0, 24, 2)
+OTHER_HOURS = (6, 12, 18)
+RETRY_MINUTES = 30  # po przejściowym błędzie nie czekamy do następnej godziny z planu
+CONFIRM_MINUTES = 15  # jak często zaglądać do skrzynki, gdy prośba Amazona się spóźnia
 
 
 def log(msg):
@@ -151,21 +155,23 @@ def alert(cfg, state, error):
     save_state(state)
 
 
-def rest(minutes, stamp):
-    """Czeka, ale budzi się wcześniej, gdy ktoś poprawi config.env."""
-    end = time.time() + minutes * 60
-    while time.time() < end:
-        time.sleep(min(30, max(1, end - time.time())))
+def next_check(now):
+    """Najbliższa godzina z planu, późniejsza niż now (czas lokalny)."""
+    for days in range(2):
+        day = now.date() + timedelta(days=days)
+        for hour in RELEASE_HOURS if day.weekday() in RELEASE_DAYS else OTHER_HOURS:
+            when = datetime.combine(day, clock(hour))
+            if when > now:
+                return when
+
+
+def rest(until, stamp):
+    """Czeka, ale budzi się wcześniej, gdy ktoś poprawi config.env. Zwraca True, jeśli plik się zmienił."""
+    while (left := (until - datetime.now()).total_seconds()) > 0:
+        time.sleep(min(30, max(1, left)))
         if CONFIG.exists() and CONFIG.stat().st_mtime != stamp:
-            return
-
-
-def interval(cfg, now=None):
-    """Pliki pojawiają się we wtorki po południu, więc od wtorku 12:00 do końca środy sprawdzamy częściej."""
-    now = now or datetime.now()
-    if (now.weekday() == 1 and now.hour >= 12) or now.weekday() == 2:
-        return min(RELEASE_MINUTES, cfg["CHECK_MINUTES"])
-    return cfg["CHECK_MINUTES"]
+            return True
+    return False
 
 
 def loop():
@@ -186,21 +192,29 @@ def loop():
             continue
         if stamp != site_stamp:  # nowy config.env, więc nowa sesja
             site, site_stamp = Site(), stamp
-        minutes = interval(cfg)
+        until = None
         state = load_state()
         try:
             check_new(cfg, state, site)
             failures = 0
         except (AuthError, mail.MailAuthError) as e:
             log(f"Błąd logowania: {e}")
-            minutes = 24 * 60  # nie próbujemy w kółko z błędnym hasłem
+            until = datetime.now() + timedelta(hours=24)  # nie próbujemy w kółko z błędnym hasłem
             alert(cfg, state, str(e))
         except Exception as e:
             failures += 1
+            until = min(datetime.now() + timedelta(minutes=RETRY_MINUTES), next_check(datetime.now()))
             log(f"Błąd: {type(e).__name__}: {e}")
             if failures >= 3:  # pojedyncza awaria sieci nie jest warta maila
                 alert(cfg, state, f"{type(e).__name__}: {e}")
-        rest(minutes, stamp)
+        if until is None:
+            until = next_check(datetime.now())
+            log(f"Następne sprawdzenie: {until:%d.%m %H:%M}")
+        while state.get("confirm") and datetime.now() < until:
+            if rest(min(until, datetime.now() + timedelta(minutes=CONFIRM_MINUTES)), stamp):
+                break
+            confirm_pending(cfg, state)
+        rest(until, stamp)
 
 
 def verify(cfg):

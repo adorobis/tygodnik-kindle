@@ -27,8 +27,4 @@ def load(path: Path, required=REQUIRED) -> dict:
     if missing:
         raise ConfigError("brakuje w config.env: " + ", ".join(missing))
     cfg["GMAIL_APP_PASSWORD"] = "".join(cfg.get("GMAIL_APP_PASSWORD", "").split())
-    try:
-        cfg["CHECK_MINUTES"] = max(15, int(cfg.get("CHECK_MINUTES") or 60))
-    except ValueError:
-        raise ConfigError("CHECK_MINUTES musi być liczbą") from None
     return cfg
